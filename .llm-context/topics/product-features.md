@@ -460,6 +460,7 @@ prose, skipping tool calls/results, spinners, echoed input, and other chrome.
 | `Ctrl+b a` | Voice input: record, then transcribe into pane |
 | `Ctrl+b p` | Voice playback: speak/stop latest pane output |
 | `Ctrl+b o` | Speak mode: stream agent output as speech (one pane) |
+| `Ctrl+b P` | Read what you just selected aloud, verbatim (again to stop) |
 
 ---
 
@@ -519,3 +520,40 @@ its name suggests. The boundary-finding still runs, in a smaller window.
 
 **File**: `plugins/stt/wake-listener.sh`, `prototype/speak_loop.py`,
 `prototype/agent_source.py`
+
+---
+
+### 13. Read a Selection Aloud (`Ctrl+b P`)
+
+Select any text, press `Ctrl+b P`, and it is read **verbatim** in the speak-mode
+voice (Kokoro `am_michael`, falling back to `say`). Press `Ctrl+b P` again — or
+`Ctrl+b p` — to stop. No summarizing: you chose exactly what to hear.
+
+- **Source is the macOS clipboard**, because it is the one place every way of
+  selecting reaches. A drag in a **Claude Code pane never reaches tmux**: Claude
+  Code turns on mouse tracking (`#{mouse_any_flag}` = 1), so tmux forwards the
+  drag to it, and it copies on select (`copyOnSelect`, default on). A drag in
+  any other pane is tmux copy mode, now piped to `pbcopy` (`copy-command`, set
+  by `install.sh`, because iTerm2 ignores tmux's OSC 52 by default). Option+drag
+  then Cmd+C (iTerm2's own selection) lands there too.
+- **Passwords are never read.** A clipboard item a password manager marks with
+  `org.nspasteboard.ConcealedType` (or `TransientType`, or a 1Password type) is
+  refused with a message instead.
+- **Cleanup only, same words**: terminal hard-wraps are rejoined; Claude Code's
+  `⏺`/`⎿` glyphs, box-drawing borders and markdown marks are dropped; each list
+  item becomes its own sentence so the voice pauses between them.
+- **Fast first word**: a ~90-char opening chunk (`TTS_SELECTION_FIRST_CHARS`),
+  the rest synthesized ahead on two workers while it plays. Measured 1.9s to
+  first audio at load 12, versus 6.6s with speak mode's 240-char opener.
+- **With speak mode on**, the narration is held through the speak loop's own
+  pause file and released when the reading ends. A pause that was already yours
+  — or a "pause" said during the reading — is left alone. The text is published
+  to `<spool>/tts.speaking`, so the wake listener's echo guard does not hear a
+  selection containing "send" as a command.
+- One reading at a time; it also silences a `Ctrl+b p` playback in progress.
+- Limits: `TTS_SELECTION_MAX_CHARS` (default 20000).
+
+**File**: `plugins/tts/speak-selection.py`, `plugins/tts/kokoro-start.sh`
+(shared with `toggle-speak.sh`), `plugins/tts/toggle-tts.sh` (Ctrl+b p stops a
+reading), `install.sh` (binding + `copy-command`)
+**Test**: `python3 tests/test-speak-selection.py` (30 cases, no audio, no Kokoro)

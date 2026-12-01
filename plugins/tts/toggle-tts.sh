@@ -74,6 +74,14 @@ TTS_PROGRESS_INTERVAL="${TTS_PROGRESS_INTERVAL:-1}"
 # split_speech_for_synthesis, synthesize_chunk, synthesize_local_chunk.
 source "$SCRIPT_DIR/tts-lib.sh"
 
+# A selection being read aloud (Ctrl+b P) is "the thing talking", and this is
+# the stop key — so it stops that first, speak mode or not. Exit 0 = it was
+# reading and is now stopped; 1 = nothing to stop, carry on as usual.
+if python3 "$SCRIPT_DIR/speak-selection.py" --stop 2>/dev/null; then
+    tmux display-message "Stopped reading"
+    exit 0
+fi
+
 # Speak mode (Ctrl+b o) owns the audio channel while active — a one-shot
 # playback would fight it for the playback slot and talk over it.
 STREAM_PANE_FILE="$TTS_DIR/stream.pane"
