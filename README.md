@@ -24,6 +24,7 @@ Tmux workflow for managing parallel Claude Code or Codex sessions across multipl
 - **Ctrl+b y**: Choose or switch the active worktree between Claude Code and Codex
 - **Ctrl+b a**: Voice input with whisper.cpp (press once to record, again to transcribe)
 - **Ctrl+b p**: Voice playback for the latest active pane output
+- **Ctrl+b P**: Read what you just selected aloud (press again to stop)
 - **Shift+Enter**: Insert newline in Claude Code REPL (requires iTerm2 with CSI u — see below)
 - **Mouse/trackpad**: Scroll tmux panes and click to select panes
 - **Option+drag**: Select and copy text (Cmd+C to copy, iTerm2 native selection)
@@ -149,6 +150,7 @@ When switching from one product to the other, para-llm captures the pane transcr
 
 - Press `Ctrl+b a` to start recording, then `Ctrl+b a` again to transcribe into the active pane.
 - Press `Ctrl+b p` to speak the latest readable output from the active pane, then `Ctrl+b p` again to stop playback.
+- Select any text (drag in a Claude pane, or anywhere else), then press `Ctrl+b P` to hear it read aloud verbatim in the speak-mode voice; `Ctrl+b P` again to stop. A password-manager item on the clipboard is never read.
 
 Voice is always installed by `install.sh`. STT uses `sox` and `whisper-cpp`. TTS uses Microsoft `edge-tts` with `en-US-AndrewNeural` by default and plays audio with `afplay` on macOS. Before playback, para-llm asks `codex` to turn the latest pane text into concise speakable prose, so code blocks, diffs, logs, and long output are summarized instead of read verbatim. (Headless `claude -p` was retired as a summarizer because it now meters against a separate paid credit pool — see ADR-009; set `TTS_SUMMARIZE=0` to skip summarization entirely.) While TTS is preparing the summary and audio, para-llm shows a live `TTS: <stage> (Ns)` progress indicator and plays a subtle repeating click so you know playback is working before the first utterance. If summarization is unavailable, playback falls back to the extracted pane text.
 

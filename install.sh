@@ -551,6 +551,16 @@ bind-key a run-shell -b "$SCRIPT_DIR/plugins/stt/toggle-stt.sh"
 # Ctrl+b p: Toggle text-to-speech playback for the active pane
 bind-key p run-shell -b "$SCRIPT_DIR/plugins/tts/toggle-tts.sh"
 
+# Ctrl+b P: read what you just selected aloud, verbatim (press again to stop).
+# Reads the clipboard, which every way of selecting reaches: Claude Code copies
+# on select, tmux copy mode pipes to pbcopy (below), iTerm2 has Cmd+C.
+bind-key P run-shell -b "python3 '$SCRIPT_DIR/plugins/tts/speak-selection.py' --pane '#{pane_id}'"
+
+# tmux copy-mode selections go to the macOS clipboard too. Without this they
+# only reach it through OSC 52, which iTerm2 ignores unless "Applications in
+# terminal may access clipboard" is on — so Ctrl+b P would read a stale one.
+if-shell "command -v pbcopy" "set -s copy-command 'pbcopy'"
+
 # Ctrl+b o: Toggle speak mode — the tail->rewrite->speak loop (reads the
 # agent's transcript instead of polling the screen; catch-up recap on start).
 # NOTE: overrides tmux's default "o" (cycle pane).

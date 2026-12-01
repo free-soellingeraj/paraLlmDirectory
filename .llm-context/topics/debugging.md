@@ -38,6 +38,24 @@ Disable the indicator with `TTS_PROGRESS_ENABLED=0`. See BUG-018.
 
 **File**: `plugins/tts/toggle-tts.sh` (`set_phase`, `start_progress_loop`)
 
+## Ctrl+b P (read selection) does nothing or reads the wrong text
+
+- Its output goes to `/tmp/para-llm-tts/selection.log` (tmux would otherwise
+  paint a run-shell's output over the pane). One line per reading: words,
+  chunks played, whether it was stopped, and whether Kokoro was unavailable.
+- **Reads old text** → the selection never reached the clipboard. Check
+  `tmux show -s copy-command` is `pbcopy` (a drag in a non-Claude pane), or that
+  Claude Code's `copyOnSelect` is not off (`/config`).
+- **"Not reading the clipboard: it holds a concealed item"** → a password
+  manager's item is on the clipboard; that refusal is deliberate.
+- **Robot voice** → Kokoro did not answer within `TTS_SELECTION_KOKORO_WAIT`
+  (12s); see `/tmp/para-speakloop/kokoro-daemon.log`.
+- **Speak mode stays silent afterwards** → look for a leftover
+  `/tmp/para-llm-tts/selection.hold`; the next Ctrl+b P lifts it, or delete it
+  and `/tmp/para-speakloop/<pane>.pause`.
+
+**File**: `plugins/tts/speak-selection.py`
+
 ## Running Scripts in Debug Mode
 
 ### Bash Debug Output
