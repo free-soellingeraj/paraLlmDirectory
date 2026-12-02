@@ -33,7 +33,7 @@ AFPLAY_LOG = SCRATCH / "afplay.log"
     "#!/bin/sh\n"
     f'held=free; [ -e "{RUN}/77.pause" ] && held=held\n'
     f'printf "%s|%s\\n" "$(cat "$1")" "$held" >> "{AFPLAY_LOG}"\n'
-    "sleep 0.05\n")
+    'sleep "${AFPLAY_SLEEP:-0.05}"\n')
 (BIN / "afplay").chmod(0o755)
 os.environ["PATH"] = f"{BIN}:{os.environ['PATH']}"
 
@@ -87,7 +87,8 @@ def played():
 
 def reset():
     ss.STOP.clear()
-    for f in (AFPLAY_LOG, TTS / "stream.pane", ss.HOLD_FILE, ss.PID_FILE):
+    for f in (AFPLAY_LOG, TTS / "stream.pane", ss.HOLD_FILE, ss.PID_FILE,
+              ss.PAUSED_FILE):
         f.unlink(missing_ok=True)
     for f in RUN.glob("*"):
         f.unlink()
@@ -209,6 +210,44 @@ expect(ss.main(["--stop"]) == 1 and stranger.poll() is None,
        "a reused pid that is not this script is never killed")
 stranger.kill()
 expect(ss.main(["--stop"]) == 1, "--stop with nothing running says so (exit 1)")
+
+print("\npause and play: the wake listener's selection.paused")
+reset()
+os.environ["AFPLAY_SLEEP"] = "0.6"                 # long enough to cut mid-sentence
+t = threading.Thread(target=ss.read_aloud, args=(StubVoice(), "one | two", None))
+t.start()
+time.sleep(0.25)                                   # "one" is playing
+ss.PAUSED_FILE.touch()                             # you said "pause"
+time.sleep(0.6)
+expect([p[0] for p in played()] == ["one"],
+       "'pause' cuts the sentence in progress, and nothing more plays")
+ss.PAUSED_FILE.unlink()                            # you said "play"
+t.join(5)
+expect([p[0] for p in played()] == ["one", "one", "two"],
+       "'play' replays the cut sentence from its start, then carries on")
+os.environ["AFPLAY_SLEEP"] = "0.05"
+reset()
+ss.PAUSED_FILE.touch()
+t = threading.Thread(target=ss.read_aloud, args=(StubVoice(), "a | b", None))
+t.start()
+time.sleep(0.3)
+expect(played() == [], "nothing plays while paused")
+ss.STOP.set()
+t.join(2)
+expect(not t.is_alive() and played() == [], "stopping a paused reading ends it, silently")
+ss.STOP.clear()
+
+print("\n--restart: 'read that' replaces a reading instead of toggling it off")
+reset()
+dummy = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)",
+                          "speak-selection"])
+ss.PID_FILE.write_text(str(dummy.pid))
+ss.PAUSED_FILE.touch()                             # left by a reading stopped while paused
+rc = ss.main(["--file", str(src), "--restart"])
+expect(rc == 0 and dummy.poll() is not None
+       and [p[0] for p in played()] == ["First sentence.", "Second sentence."],
+       "the old reading is stopped and the new selection is read in full")
+expect(not ss.PAUSED_FILE.exists(), "a stale pause does not hold the new reading")
 
 subprocess.run(["rm", "-rf", str(SCRATCH)])
 print(f"\n-----------------------------------------\npassed {PASS}   failed {FAIL}")

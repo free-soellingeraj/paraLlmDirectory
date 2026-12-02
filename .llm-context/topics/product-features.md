@@ -460,7 +460,7 @@ prose, skipping tool calls/results, spinners, echoed input, and other chrome.
 | `Ctrl+b a` | Voice input: record, then transcribe into pane |
 | `Ctrl+b p` | Voice playback: speak/stop latest pane output |
 | `Ctrl+b o` | Speak mode: stream agent output as speech (one pane) |
-| `Ctrl+b P` | Read what you just selected aloud, verbatim (again to stop) |
+| `Ctrl+b P` | Read what you just selected aloud, verbatim (again to stop); in speak mode, say "read that" |
 
 ---
 
@@ -529,6 +529,20 @@ Select any text, press `Ctrl+b P`, and it is read **verbatim** in the speak-mode
 voice (Kokoro `am_michael`, falling back to `say`). Press `Ctrl+b P` again — or
 `Ctrl+b p` — to stop. No summarizing: you chose exactly what to hear.
 
+**By voice, in speak mode**: select, then say **"read that"** (or "read this").
+- Light framing is fine: "okay, read that", "can you read that out loud".
+- A sentence containing it is not a command: "did you read that" and "I read
+  that one" do not fire.
+- Saying it again reads the *new* selection, replacing the reading in progress
+  (`--restart`) instead of toggling it off.
+- While a selection is being read, **"pause"** pauses the reading and **"play"**
+  resumes it from the start of the cut sentence. **"cancel"** stops it.
+- Dictation pauses the reading while you talk.
+- The phrases are configurable: `STT_WAKE_READ_PHRASES`, `|`-separated (empty
+  disables the command).
+- Matching detail: the phrase is bound into one token ("readthat") on both
+  sides of the echo guard, so the narration saying "that" cannot eat yours.
+
 - **Source is the macOS clipboard**, because it is the one place every way of
   selecting reaches. A drag in a **Claude Code pane never reaches tmux**: Claude
   Code turns on mouse tracking (`#{mouse_any_flag}` = 1), so tmux forwards the
@@ -547,7 +561,8 @@ voice (Kokoro `am_michael`, falling back to `say`). Press `Ctrl+b P` again — o
   first audio at load 12, versus 6.6s with speak mode's 240-char opener.
 - **With speak mode on**, the narration is held through the speak loop's own
   pause file and released when the reading ends. A pause that was already yours
-  — or a "pause" said during the reading — is left alone. The text is published
+  is left alone. "Resume" during a reading (a "recap", say) means resume *after*
+  it: the listener hands the pause to the reader rather than lifting it. The text is published
   to `<spool>/tts.speaking`, so the wake listener's echo guard does not hear a
   selection containing "send" as a command.
 - One reading at a time; it also silences a `Ctrl+b p` playback in progress.
@@ -555,5 +570,8 @@ voice (Kokoro `am_michael`, falling back to `say`). Press `Ctrl+b P` again — o
 
 **File**: `plugins/tts/speak-selection.py`, `plugins/tts/kokoro-start.sh`
 (shared with `toggle-speak.sh`), `plugins/tts/toggle-tts.sh` (Ctrl+b p stops a
-reading), `install.sh` (binding + `copy-command`)
-**Test**: `python3 tests/test-speak-selection.py` (30 cases, no audio, no Kokoro)
+reading), `install.sh` (binding + `copy-command`),
+`plugins/stt/wake-listener.sh` ("read that", `do_read`, `matches_read`,
+`bind_phrases`, and the reading's pause / play / cancel)
+**Test**: `python3 tests/test-speak-selection.py` (36 cases, no audio, no
+Kokoro); `/bin/bash tests/test-command-matching.sh` ("read that" sections)

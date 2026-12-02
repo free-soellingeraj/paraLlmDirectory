@@ -166,7 +166,7 @@ if command -v whisper-stream >/dev/null 2>&1 && command -v rec >/dev/null 2>&1; 
         nohup bash "$ROOT/plugins/stt/wake-listener.sh" "$PANE_ID" "$SPOOL" \
             > "$RUN/$SAFE.wake.log" 2>&1 &
     echo $! > "$WAKE_PIDF"
-    HINT="transcribe / send / pause / play / repeat / recap / cancel / forward / window"
+    HINT="transcribe / send / pause / play / repeat / recap / cancel / forward / window / read that"
 else
     HINT="narration only (whisper/sox missing)"
 fi

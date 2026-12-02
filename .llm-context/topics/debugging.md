@@ -53,8 +53,17 @@ Disable the indicator with `TTS_PROGRESS_ENABLED=0`. See BUG-018.
 - **Speak mode stays silent afterwards** → look for a leftover
   `/tmp/para-llm-tts/selection.hold`; the next Ctrl+b P lifts it, or delete it
   and `/tmp/para-speakloop/<pane>.pause`.
+- **A reading went quiet mid-sentence and stays quiet** → it is paused:
+  `/tmp/para-llm-tts/selection.paused` exists. Say "play", or press Ctrl+b P to
+  stop it.
+- **"read that" did nothing** → `grep "read" /tmp/para-llm-tts/stream.log`.
+  - `read trigger:` means it fired; the reading's own result is in
+    `selection.log` ("Nothing to read" means the clipboard was empty).
+  - `no trigger ('read that' heard): …` gives the reason: usually extra words
+    in the line, or the echo latch from the previous one.
+  - Nothing at all means whisper never heard the phrase; say `diagnostic`.
 
-**File**: `plugins/tts/speak-selection.py`
+**File**: `plugins/tts/speak-selection.py`, `plugins/stt/wake-listener.sh`
 
 ## Running Scripts in Debug Mode
 

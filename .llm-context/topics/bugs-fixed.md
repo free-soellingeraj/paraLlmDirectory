@@ -2008,3 +2008,67 @@ shell error there means the listener is not running at all.
 **File**: plugins/stt/wake-listener.sh (`register_cmd`, `word_is_cmd`)
 **Test**: `/bin/bash tests/test-command-matching.sh` (114 pass under 3.2; the
 suite now runs under the shell the listener really gets)
+
+## BUG-079: the echo guard never subtracted the last word of a narrated sentence
+
+**Symptom.** None reported yet; found while adding "read that". A narrated
+sentence that *ends* on a command word — "If it looks right, say send." — could
+fire that command from the speakers.
+
+**Cause.** `narration_update` put `tts.speaking` into the subtraction pool
+verbatim. `speak_loop.py` writes that file lowercased but with its punctuation,
+so the pool held `send.` while whisper's line, through `normalize()`, held
+`send`. They never compared equal, so the last word of every narrated sentence
+(and any word next to a comma) escaped subtraction. A lone survivor is exactly
+what the ≤2-word rule accepts as a command.
+
+The suite hid it: its `narrating` helper appended `normalize(text)` straight to
+the pool, a cleaner pool than the listener ever had. Pointed at the old
+`narration_update`, one existing BUG-069 case fails as well: the live listener
+could never have passed it.
+
+**Fix.** `narration_words()` puts the narration into the shape `normalize()`
+gives the mic: lowercase letters and single spaces. It deliberately keeps
+bracketed text, because in narration that is words the speakers really say,
+not whisper's noise markup. `narrating` in the suite now writes the file the
+way `speak_loop` does and reads it back through the real `narration_update`.
+
+**File**: plugins/stt/wake-listener.sh (`narration_words`, `narration_update`)
+**Test**: `/bin/bash tests/test-command-matching.sh` — "BUG-079" section (4
+cases that fired before)
+
+## BUG-080: a selection reading (Ctrl+b P) ignored "pause", and dictation un-held it
+
+**Symptom.** Found while wiring "read that" to the reader, before anyone hit it:
+- During a Ctrl+b P reading, "pause" did not pause the reading. It set the
+  narration's pause, which the reading was already holding, and the reading
+  talked straight through.
+- "transcribe" during a reading left the reading playing into the dictation
+  mic.
+- When the dictation ended, `resume_playback` deleted the speak loop's pause
+  file, which was the reading's hold, so the agent started narrating over the
+  selection.
+
+**Cause.** `speak-selection.py` plays outside `speak_loop`, and the listener
+only knew how to pause `speak_loop`. Nothing told it a reading existed.
+
+**Fix.** The reader now pauses while `/tmp/para-llm-tts/selection.paused`
+exists. It cuts the sentence in progress and replays it from its start on
+resume. The listener drives that file:
+- "pause" during a reading pauses the reading, and "play" resumes it. Saying
+  "pause" again also pauses the narration, so it stays quiet afterwards.
+- Dictation pauses the reading and resumes it when it ends. A reading you
+  paused yourself stays paused; this is tracked by the reader's pid.
+- "cancel" stops the reading.
+- `resume_playback` never lifts the narration's pause under a live reading. It
+  hands the pause to the reader instead (`selection.hold`), and the reader
+  lifts it when it finishes.
+- A paused reading is stopped when the listener exits, since nobody is left to
+  say "play".
+
+**File**: plugins/stt/wake-listener.sh (`reading_*`, `resume_reading`,
+`pause_playback`, `resume_playback`, `do_pause`, `do_play`, `do_cancel`),
+plugins/tts/speak-selection.py (`play`, `PAUSED_FILE`)
+**Test**: `tests/test-command-matching.sh` — "read that: pause / play / cancel /
+dictation" (18 checks against the real handlers); `tests/test-speak-selection.py`
+— "pause and play"

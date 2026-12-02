@@ -63,6 +63,10 @@ STT_WAKE_REWIND_WORD="${STT_WAKE_REWIND_WORD:-rewind}"
 STT_WAKE_CLEAR_WORD="${STT_WAKE_CLEAR_WORD:-text box}"
 STT_WAKE_DIGEST_WORD="${STT_WAKE_DIGEST_WORD:-digest}"
 STT_WAKE_DIAGNOSTIC_WORD="${STT_WAKE_DIAGNOSTIC_WORD:-diagnostic}"
+# "read that": read what you last selected (the clipboard) aloud, verbatim — the
+# voice twin of Ctrl+b P (plugins/tts/speak-selection.py). '|'-separated
+# phrases, each matched as a whole phrase (see bind_phrases).
+STT_WAKE_READ_PHRASES="${STT_WAKE_READ_PHRASES:-read that|read this}"
 # Every accepted command clicks; every failed action buzzes.
 STT_WAKE_ACK_SOUND="${STT_WAKE_ACK_SOUND-/System/Library/Sounds/Pop.aiff}"
 STT_WAKE_FAIL_SOUND="${STT_WAKE_FAIL_SOUND-/System/Library/Sounds/Basso.aiff}"
@@ -145,6 +149,44 @@ chime() {
 player_pid() { cat "$SPOOL/player.pid" 2>/dev/null; }
 framing_pid() { cat "$SPOOL/framing.pid" 2>/dev/null; }
 
+# --- a selection being read aloud (Ctrl+b P, or "read that") ------------------
+# speak-selection.py plays OUTSIDE speak_loop, holding the narration through the
+# loop's pause file while it reads. It is playback all the same: "pause" has to
+# pause it, dictation has to quiet it so the mic does not record it, and nothing
+# may lift the narration's pause while it is still talking. It pauses while
+# SEL_PAUSED_FILE exists (cutting the sentence in progress, which it replays
+# from the start on resume), so that one file is the whole control surface.
+SEL_SCRIPT="$SCRIPT_DIR/../tts/speak-selection.py"
+SEL_PID_FILE="$TTS_DIR/selection.pid"
+SEL_HOLD_FILE="$TTS_DIR/selection.hold"
+SEL_PAUSED_FILE="$TTS_DIR/selection.paused"
+# The reading YOU paused, by pid, so that dictation ending does not resume it.
+# A pid rather than a flag: the next reading is a different pid, so a value
+# left over from a reading that was stopped can never hold the next one.
+READ_PAUSED_PID=""
+
+reading_pid() {
+    local p
+    p="$(cat "$SEL_PID_FILE" 2>/dev/null)"
+    { [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null; } || return 1
+    # PIDs are reused; only trust one that is still the reader. (Compared in
+    # the shell, not `| grep -q`: under pipefail an early-exiting grep can
+    # turn a match into a failure.)
+    [[ "$(ps -o command= -p "$p" 2>/dev/null)" == *speak-selection* ]] || return 1
+    printf '%s' "$p"
+}
+reading_active() { reading_pid >/dev/null; }
+reading_paused_by_you() {
+    local p
+    p="$(reading_pid)" && [[ -n "$READ_PAUSED_PID" && "$p" == "$READ_PAUSED_PID" ]]
+}
+# Undo a pause the LISTENER put on the reading (dictation). One you asked for
+# stays until you say "play".
+resume_reading() {
+    reading_paused_by_you || rm -f "$SEL_PAUSED_FILE" 2>/dev/null
+    return 0
+}
+
 # SIGSTOP freezes the player loop, but the in-flight afplay keeps draining
 # its CoreAudio buffer — the current sentence would play to the end while the
 # user is dictating. Freeze the loop first (no new chunks start), then KILL
@@ -167,11 +209,30 @@ pause_playback() {
     if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
         signal_tree STOP "$pid"
     fi
+    # A selection being read is playback too.
+    reading_active && touch "$SEL_PAUSED_FILE" 2>/dev/null
+    return 0
 }
 
 resume_playback() {
     local pid
-    [[ -n "${SPEAKLOOP_PAUSE_FILE:-}" ]] && rm -f "$SPEAKLOOP_PAUSE_FILE" 2>/dev/null || true
+    if [[ -n "${SPEAKLOOP_PAUSE_FILE:-}" ]]; then
+        if reading_active; then
+            # Never start the narration under a reading. Hand its pause to the
+            # reader instead, which lifts it when the reading ends — so
+            # "resume" during a reading means "resume after it". Lifting it
+            # here is what made the agent talk over a selection the moment a
+            # dictation ended.
+            if [[ -e "$SPEAKLOOP_PAUSE_FILE" ]]; then
+                printf '%s' "$SPEAKLOOP_PAUSE_FILE" > "$SEL_HOLD_FILE" 2>/dev/null
+                # ...unless it finished in the meantime, and will never lift it.
+                reading_active || rm -f "$SPEAKLOOP_PAUSE_FILE" "$SEL_HOLD_FILE" 2>/dev/null
+            fi
+        else
+            rm -f "$SPEAKLOOP_PAUSE_FILE" 2>/dev/null || true
+        fi
+    fi
+    resume_reading
     pid="$(framing_pid)"
     [[ -n "$pid" ]] && signal_tree CONT "$pid"
     pid="$(player_pid)"
@@ -312,7 +373,11 @@ cleanup() {
     [[ -n "$pid" ]] && signal_tree TERM "$pid"
     # From the variable: stop_pane may have removed the spool already.
     [[ -n "${DEVICE_POLL_PID:-}" ]] && signal_tree TERM "$DEVICE_POLL_PID"
-    # Never leave playback suspended.
+    # Never leave playback suspended. A reading paused by voice has nobody left
+    # to say "play" once this listener is gone, so it is stopped instead.
+    if reading_active && [[ -e "$SEL_PAUSED_FILE" ]]; then
+        python3 "$SEL_SCRIPT" --stop >/dev/null 2>&1 || true
+    fi
     resume_playback
     rm -f "$STATE_FILE" "$REC_PID_FILE" "$STREAM_PID_FILE" \
           "${DEVICE_POLL_PID_FILE:-}" "${DEVICE_FILE:-}"
@@ -559,6 +624,19 @@ log_near_miss() {
     for w in $norm; do count=$((count + 1)); done
     (( count )) || return 0
 
+    # "read that" is a bound phrase, not a stem, so it is reported on its own.
+    if [[ -n "$READ_STEM" ]] && line_has_read "$norm"; then
+        local why
+        if [[ "$echo_stem" == "$READ_STEM" ]]; then
+            why="echo latch for 'read that' still armed — clears on the next line without it, or after ${STT_WAKE_ECHO_LATCH_SECS}s"
+        else
+            why="'read that' was part of a longer phrase — say it on its own, or with 'okay' / 'please'"
+        fi
+        near_miss_quiet "read:$why" && return 0
+        log_lifecycle "no trigger ('read that' heard): $why  [heard: '$raw']  [yours after removing the agent: '$norm']"
+        return 0
+    fi
+
     # stem:label:exact — "exact" commands must be the whole word, the rest match
     # by word-prefix. Listed in dispatch order.
     local spec stem label exact hit="" hitword="" whole=1
@@ -685,6 +763,74 @@ matches_clear() {
     [[ "$count" -le 4 ]]
 }
 
+# --- "read that": a phrase whose second word the narration says constantly ---
+# Subtraction works word by word, so the agent saying "that" anywhere in the
+# last twelve seconds would remove YOUR "that" and leave a lone "read" — the
+# command could only ever fire into silence. So each phrase is bound into one
+# token ("readthat") on both sides before subtracting: the narration cancels
+# yours only by saying the whole phrase.
+READ_PHRASES=()
+READ_TOKENS=" "
+setup_read_phrases() {
+    local p IFS='|'
+    READ_PHRASES=()
+    READ_TOKENS=" "
+    for p in $STT_WAKE_READ_PHRASES; do
+        p="$(normalize "$p")"
+        [[ -n "$p" ]] || continue
+        READ_PHRASES+=("$p")
+        READ_TOKENS+="${p// /} "
+    done
+}
+setup_read_phrases
+# Key for the echo latch and the debounce; empty disables the command.
+READ_STEM="${READ_TOKENS# }"
+READ_STEM="${READ_STEM%% *}"
+
+bind_phrases() {
+    local l=" $1 " p t i pass
+    # Two passes: a replacement eats the space the next phrase starts with, so
+    # "read that read that" needs a second pass for every other one.
+    for pass in 1 2; do
+        for (( i = 0; i < ${#READ_PHRASES[@]}; i++ )); do
+            p="${READ_PHRASES[i]}"
+            t="${p// /}"
+            [[ "$p" == "$t" ]] && continue
+            l="${l// $p / $t }"
+        done
+    done
+    l="${l# }"
+    printf '%s' "${l% }"
+}
+
+line_has_read() {
+    local w
+    for w in $1; do
+        [[ "$READ_TOKENS" == *" $w "* ]] && return 0
+    done
+    return 1
+}
+
+# The phrase, alone or repeated, with a little of how people actually ask
+# around it: "okay, read that", "can you read this out loud". Anything else in
+# the line means it was part of a sentence — "did you read that", "I read that
+# one" — and the clipboard is not read out over a conversation.
+matches_read() {
+    local lead=" ok okay please hey now so and um uh can could would will you "
+    local tail=" please aloud out loud again now back for to me "
+    local -a w
+    w=($1)
+    local s=0 e=${#w[@]} i
+    (( e > 0 )) || return 1
+    while (( s < e )) && [[ "$lead" == *" ${w[s]} "* ]]; do s=$((s + 1)); done
+    while (( e > s )) && [[ "$tail" == *" ${w[e-1]} "* ]]; do e=$((e - 1)); done
+    (( e > s )) || return 1
+    for (( i = s; i < e; i++ )); do
+        [[ "$READ_TOKENS" == *" ${w[i]} "* ]] || return 1
+    done
+    return 0
+}
+
 # --- Command debounce ---------------------------------------------------------
 # A command that seems not to have worked gets said again, and again. Every
 # repeat used to fire: three "window"s meant three hand-offs, which is precisely
@@ -798,13 +944,28 @@ NARR_LAST=""
 # Keep a rolling record of what the agent has said recently. whisper's window is
 # --length 6000, so a line can straddle a chunk boundary; one chunk is not
 # enough history.
+# The narration's text in the same shape normalize() gives the mic's: lowercase
+# letters and single spaces. speak_loop (and speak-selection.py) publish it
+# lowercased but WITH its punctuation, and the pool used to keep it that way —
+# so "then press send." put "send." in the pool, which never equals the "send"
+# whisper hears. The last word of every narrated sentence escaped subtraction,
+# and a sentence ending in a command word could fire it. Unlike normalize()
+# this keeps bracketed text: that is whisper's noise markup, but in narration
+# it is words the speakers really say.
+narration_words() {
+    printf '%s' "$1" | tr '\n\t' '  ' | tr '[:upper:]' '[:lower:]' \
+        | tr -cd 'a-z ' | tr -s ' ' | sed -E 's/^ +//; s/ +$//'
+}
+
 narration_update() {
-    local cur
-    cur="$(cat "$TTS_SPEAKING_FILE" 2>/dev/null)"
-    if [[ -n "$cur" && "$cur" != "$NARR_LAST" ]]; then
-        NARR_TEXT+=("$cur")
+    local raw
+    raw="$(cat "$TTS_SPEAKING_FILE" 2>/dev/null)"
+    # Deduplicated on the RAW text, so the per-line cost while nothing new is
+    # being said stays one `cat`; only a new chunk is normalized.
+    if [[ -n "$raw" && "$raw" != "$NARR_LAST" ]]; then
+        NARR_TEXT+=("$(bind_phrases "$(narration_words "$raw")")")
         NARR_AT+=("$SECONDS")
-        NARR_LAST="$cur"
+        NARR_LAST="$raw"
     fi
     # Drop anything older than the window.
     while (( ${#NARR_AT[@]} > 0 ))         && (( SECONDS - ${NARR_AT[0]} > STT_WAKE_NARRATION_WINDOW )); do
@@ -814,7 +975,10 @@ narration_update() {
 }
 
 subtract_narration() {
-    local line="$1" w i
+    local line w i
+    # Phrase commands are bound into one token first, on this side as on the
+    # pool's (narration_update), so they subtract as a unit. See bind_phrases.
+    line="$(bind_phrases "$1")"
     (( ${#NARR_TEXT[@]} )) || { printf '%s' "$line"; return 0; }
     local -a pool=()
     for w in ${NARR_TEXT[@]+"${NARR_TEXT[@]}"}; do pool+=($w); done
@@ -1124,6 +1288,8 @@ line_has_echo() {
             || line_has_stem "$line" "$TRANSCRIBE_ALT_STEM"
     elif [[ "$stem" == "$SEND_STEM" ]]; then
         line_has_send "$line"
+    elif [[ -n "$READ_STEM" && "$stem" == "$READ_STEM" ]]; then
+        line_has_read "$line"      # "read this" echoes a "read that" trigger
     else
         line_has_stem "$line" "$stem"
     fi
@@ -1278,6 +1444,9 @@ end_dictation() {
     if [[ "$PAUSED" != "1" ]]; then
         resume_playback
     fi
+    # The reading dictation quieted comes back either way: your narration pause
+    # was never a pause of the reading.
+    resume_reading
     tmux refresh-client -S 2>/dev/null || true
 
     if [[ -z "$text" ]]; then
@@ -1796,6 +1965,13 @@ do_cancel() {
         return 0
     fi
     : > "${SPEAKLOOP_CANCEL_FILE:-${SPEAKLOOP_PAUSE_FILE%.pause}.cancel}"
+    # A selection being read is part of "everything playing": it stops too.
+    # After the cancel file, so the narration it releases is already cleared.
+    if reading_active; then
+        READ_PAUSED_PID=""
+        python3 "$SEL_SCRIPT" --stop >/dev/null 2>&1 || true
+        log_lifecycle "cancel: stopped the selection reading"
+    fi
     if [[ "$PAUSED" == "1" ]]; then
         PAUSED=0; rm -f "$SPOOL/paused"; resume_playback
     fi
@@ -1825,6 +2001,18 @@ do_repeat_turn() {
 # "pause": stop talking NOW and stay quiet until "play". Queued audio ages out
 # via the stale-skip, so resume lands on current content, not the backlog.
 do_pause() {
+    # During a selection reading, the reading IS what you are hearing: pause
+    # it, and leave the narration alone (the reading is already holding it).
+    # This used to set the narration's pause and nothing else, so the reading
+    # talked straight through "pause". Saying "pause" again pauses the
+    # narration too, below, so it stays quiet after the reading.
+    if reading_active && ! reading_paused_by_you; then
+        READ_PAUSED_PID="$(reading_pid)"
+        touch "$SEL_PAUSED_FILE"
+        log_lifecycle "pause: selection reading paused"
+        tmux display-message -t "$PANE_ID" "⏸ Reading paused — say '$STT_WAKE_PLAY_WORD' to resume, '$STT_WAKE_CANCEL_WORD' to stop" 2>/dev/null || true
+        return 0
+    fi
     if [[ "$PAUSED" == "1" ]]; then
         buzz
         return 0
@@ -1838,6 +2026,13 @@ do_pause() {
 }
 
 do_play() {
+    # The reading you paused comes back first, from the start of its sentence.
+    if reading_paused_by_you; then
+        READ_PAUSED_PID=""
+        rm -f "$SEL_PAUSED_FILE"
+        log_lifecycle "play: selection reading resumed"
+        return 0
+    fi
     if [[ "$PAUSED" != "1" ]]; then
         buzz
         return 0
@@ -1878,6 +2073,22 @@ do_rewind() {
     echo "back 2" > "$SPOOL/player.cmd"
     kill_inflight_afplay
     log_lifecycle "rewind"
+}
+
+# "read that": read the selection aloud, verbatim — Ctrl+b P by voice. Always a
+# fresh reading of what is selected NOW (--restart), never the key's toggle: a
+# reading already playing is replaced, because saying it again means you
+# selected something else. "pause" / "play" / "cancel" control the reading.
+do_read() {
+    if [[ ! -f "$SEL_SCRIPT" ]] || ! command -v python3 >/dev/null 2>&1; then
+        buzz
+        log_lifecycle "read FAILED: needs python3 and $SEL_SCRIPT"
+        return 0
+    fi
+    READ_PAUSED_PID=""
+    nohup python3 "$SEL_SCRIPT" --pane "$PANE_ID" --restart \
+        </dev/null >/dev/null 2>&1 &
+    log_lifecycle "read: reading the selection aloud (log: $TTS_DIR/selection.log)"
 }
 
 # "text box": clear the dictated blob from Claude Code's input. A single
@@ -2046,6 +2257,14 @@ while mode_active; do
                 ack
                 debounced "$REWIND_STEM" || do_rewind
                 echo_stem="$REWIND_STEM"; echo_stem_at=$SECONDS
+            elif [[ -n "$READ_STEM" && "$echo_stem" != "$READ_STEM" ]] \
+                && matches_read "$norm_line"; then
+                # Not gated on player_speaking: it is meant to cut in over the
+                # narration, and over a reading of an earlier selection.
+                log_lifecycle "read trigger: '$line'"
+                ack
+                debounced "$READ_STEM" || do_read
+                echo_stem="$READ_STEM"; echo_stem_at=$SECONDS
             elif ! player_speaking && [[ "$echo_stem" != "$CLEAR_STEM" ]] \
                 && matches_clear "$norm_line"; then
                 log_lifecycle "clear trigger: '$line'"
