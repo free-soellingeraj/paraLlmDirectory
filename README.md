@@ -151,6 +151,7 @@ When switching from one product to the other, para-llm captures the pane transcr
 - Press `Ctrl+b a` to start recording, then `Ctrl+b a` again to transcribe into the active pane.
 - Press `Ctrl+b p` to speak the latest readable output from the active pane, then `Ctrl+b p` again to stop playback.
 - Select any text (drag in a Claude pane, or anywhere else), then press `Ctrl+b P` to hear it read aloud verbatim in the speak-mode voice; `Ctrl+b P` again to stop. A password-manager item on the clipboard is never read.
+- In speak mode (`Ctrl+b o`), select text and say **"read that"** instead. "pause", "play" and "cancel" then control the reading.
 
 Voice is always installed by `install.sh`. STT uses `sox` and `whisper-cpp`. TTS uses Microsoft `edge-tts` with `en-US-AndrewNeural` by default and plays audio with `afplay` on macOS. Before playback, para-llm asks `codex` to turn the latest pane text into concise speakable prose, so code blocks, diffs, logs, and long output are summarized instead of read verbatim. (Headless `claude -p` was retired as a summarizer because it now meters against a separate paid credit pool — see ADR-009; set `TTS_SUMMARIZE=0` to skip summarization entirely.) While TTS is preparing the summary and audio, para-llm shows a live `TTS: <stage> (Ns)` progress indicator and plays a subtle repeating click so you know playback is working before the first utterance. If summarization is unavailable, playback falls back to the extracted pane text.
 

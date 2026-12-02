@@ -18,18 +18,22 @@ terminal chrome a selection drags along is dropped — bullets, box borders,
 markdown marks, hard line wraps.
 
     speak-selection.py [--pane %N]              toggle: read the clipboard, or stop
+    speak-selection.py --restart [--pane %N]    stop any reading, read the clipboard
     speak-selection.py --file PATH [--pane %N]  read a file instead
     speak-selection.py --stop                   stop; exit 0 only if one was running
 
-One reading at a time, machine-wide. Ctrl+b P again, or Ctrl+b p, stops it.
+One reading at a time, machine-wide. Ctrl+b P again, or Ctrl+b p, stops it. In
+speak mode, saying "read that" starts one (--restart), and "pause" / "play" /
+"cancel" control it: the wake listener pauses it by creating selection.paused,
+and dictation pauses it the same way so the mic does not record it.
 
 A clipboard item a password manager marks concealed is never read: pressing the
 key with a copied password still on the clipboard must not say it out loud.
 
 Speak mode (Ctrl+b o) owns the audio while it is on, so a reading HOLDS the
 narration through the speak loop's own pause file and lets go when it ends. If
-narration was already paused by you — or you say "pause" while this is being
-read — it stays paused: the hold only ever lifts a pause it created itself.
+narration was already paused by you, it stays paused: the hold only ever lifts
+a pause it created itself (or one the listener handed it, to lift afterwards).
 """
 from __future__ import annotations
 
@@ -54,6 +58,9 @@ PID_FILE = TTS_DIR / "selection.pid"
 # pause file, so a successor can lift a hold left by a reader that was killed.
 HOLD_FILE = TTS_DIR / "selection.hold"
 LOG_FILE = TTS_DIR / "selection.log"
+# While this exists the reading is paused. The wake listener owns it ("pause",
+# "play", dictation); a reading clears a stale one when it starts.
+PAUSED_FILE = TTS_DIR / "selection.paused"
 
 MAX_CHARS = int(os.environ.get("TTS_SELECTION_MAX_CHARS", "20000"))
 # Kokoro serves 3 requests at once; leave one for the speak loop.
@@ -251,8 +258,9 @@ def hold_narration(owner: str) -> bool:
 def release_narration() -> None:
     """Lift the hold this reader placed — unless you paused in the meantime.
 
-    Saying "pause" while a selection is being read leaves the wake listener's
-    `<spool>/paused` marker; then the pause file is now yours too and stays.
+    A narration pause you set during the reading — "pause" said twice, once
+    for the reading and once for the narration — leaves the wake listener's
+    `<spool>/paused` marker, and then the pause file is yours too and stays.
     """
     try:
         pause = Path(HOLD_FILE.read_text().strip())
@@ -321,22 +329,38 @@ def ensure_kokoro(url: str, wait: float = KOKORO_WAIT) -> bool:
 
 
 def play(path: str, owner: str | None) -> None:
-    proc = subprocess.Popen(["afplay", path], stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL)
-    last = 0.0
-    while proc.poll() is None:
+    """Play one chunk, honouring a pause.
+
+    A pause cuts the chunk where it is, and resuming plays it again from its
+    start: a chunk is a sentence or two, and picking up mid-word is harder to
+    follow than hearing the sentence again. While paused nothing refreshes
+    tts.speaking, so the listener sees the speakers as quiet and accepts "play".
+    """
+    while True:
+        while PAUSED_FILE.exists() and not STOP.is_set():
+            time.sleep(0.1)
         if STOP.is_set():
-            proc.terminate()
-            break
-        now = time.monotonic()
-        if now - last > 0.4:
-            publish_speaking(owner)
-            last = now
-        time.sleep(0.08)
-    try:
-        proc.wait(timeout=2)
-    except subprocess.TimeoutExpired:
-        proc.kill()
+            return
+        proc = subprocess.Popen(["afplay", path], stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+        last = 0.0
+        cut = False
+        while proc.poll() is None:
+            if STOP.is_set() or PAUSED_FILE.exists():
+                proc.terminate()
+                cut = True
+                break
+            now = time.monotonic()
+            if now - last > 0.4:
+                publish_speaking(owner)
+                last = now
+            time.sleep(0.08)
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        if not cut or STOP.is_set():
+            return
 
 
 def read_aloud(sl, text: str, owner: str | None) -> int:
@@ -414,13 +438,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--pane", default="", help="pane for status messages")
     ap.add_argument("--file", help="read this file instead of the clipboard")
     ap.add_argument("--stop", action="store_true", help="stop a reading")
+    ap.add_argument("--restart", action="store_true",
+                    help="replace any reading in progress instead of stopping it")
     a = ap.parse_args(argv)
     TTS_DIR.mkdir(parents=True, exist_ok=True)
 
     if a.stop:
         return 0 if stop_running() else 1
-    # Toggle: the key that started a reading stops it.
-    if stop_running():
+    # Toggle: the key that started a reading stops it. "read that" restarts
+    # instead — saying it again means you selected something else.
+    if stop_running() and not a.restart:
         say_status(a.pane, "Stopped reading")
         return 0
 
@@ -443,6 +470,8 @@ def main(argv: list[str] | None = None) -> int:
     for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(s, _on_signal)
     PID_FILE.write_text(str(os.getpid()))
+    # A pause left by a reading that was stopped while paused is not this one's.
+    PAUSED_FILE.unlink(missing_ok=True)
     stop_oneshot()
     owner = speak_owner()
     try:
@@ -462,6 +491,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             if PID_FILE.read_text().strip() == str(os.getpid()):
                 PID_FILE.unlink()
+                PAUSED_FILE.unlink(missing_ok=True)
         except OSError:
             pass
     return 0

@@ -20,7 +20,8 @@ load() { local f; for f in "$@"; do eval "$(fn "$f")" || { echo "could not load 
 # --- the real implementations under test ---
 load normalize matches_word matches_exact_word matches_send ends_with_send \
      subtract_narration narration_update line_has_send line_has_stem \
-     word_is_send all_words_send is_burst cmd_forms register_cmd word_is_cmd
+     word_is_send all_words_send is_burst cmd_forms register_cmd word_is_cmd \
+     narration_words setup_read_phrases bind_phrases line_has_read matches_read
 
 # --- the few things they call out to, stubbed deterministically ---
 player_speaking() { [[ "${NARRATING:-0}" == 1 ]]; }
@@ -51,13 +52,24 @@ register_cmd digest   digest
 register_cmd diagnos  diagnostic
 register_cmd text     text
 STT_WAKE_NARRATION_WINDOW=12
+STT_WAKE_READ_PHRASES="read that|read this"
+setup_read_phrases
 SEND_VERB_BEFORE=" to will would can could should shall must may might please cant wont dont doesnt didnt "
 SECONDS=100
 
 PASS=0; FAIL=0
 reset_narration() { NARR_TEXT=(); NARR_AT=(); NARR_LAST=""; NARRATING=0; }
-narrating() {                      # the agent is speaking this text right now
-    NARR_TEXT+=("$(normalize "$1")"); NARR_AT+=("$SECONDS"); NARRATING=1
+# The agent is speaking this text right now. Published exactly as speak_loop
+# writes tts.speaking — lowercased, punctuation KEPT — and read back through the
+# listener's own narration_update. This used to append normalize(text) straight
+# to the pool, i.e. it tested a cleaner pool than the listener ever had, which
+# is how sentence-final words escaping subtraction went unseen (BUG-079).
+TTS_SPEAKING_FILE="$(mktemp -t speaking.XXXXXX)"
+trap 'rm -f "$TTS_SPEAKING_FILE"' EXIT
+narrating() {
+    printf '%s' "$1" | tr '[:upper:]' '[:lower:]' > "$TTS_SPEAKING_FILE"
+    narration_update
+    NARRATING=1
 }
 expect() {                         # expect FIRE|ignore <matcher> <stem> <heard line>
     local want="$1" kind="$2" stem="$3" heard="$4" got res
@@ -68,6 +80,7 @@ expect() {                         # expect FIRE|ignore <matcher> <stem> <heard 
         end)   matches_word       "$res" "$stem" end && got=FIRE || got=ignore ;;
         send)  ends_with_send     "$res" "$heard" && got=FIRE || got=ignore ;;
         lone)  matches_send       "$res" && got=FIRE || got=ignore ;;
+        read)  matches_read       "$res" && got=FIRE || got=ignore ;;
         *) echo "unknown matcher $kind"; exit 2 ;;
     esac
     if [[ "$got" == "$want" ]]; then
@@ -302,6 +315,151 @@ expect FIRE   word  transcri "okay transcribe nothing new to report"
 reset_narration
 narrating "the last block again"
 expect FIRE   exact repeat   "uh repeat the last block again"
+
+section "BUG-079: the narration's punctuation shielded its last word"
+# speak_loop publishes "then press send." and the pool kept the full stop, so
+# "send." never equalled the "send" whisper heard: the last word of every
+# narrated sentence escaped subtraction, and a sentence that ENDED on a command
+# word fired it. Each case below fired before the fix.
+reset_narration
+narrating "If it looks right, say send."
+expect ignore lone  send     "say send"
+expect ignore lone  send     "send"
+reset_narration
+narrating "Okay, I'll pause."
+expect ignore exact pause    "pause"
+reset_narration
+narrating "That one is worth a recap."
+expect ignore word  recap    "recap"
+# ...and you saying it over that narration still counts (count, not set).
+reset_narration
+narrating "If it looks right, say send."
+expect FIRE   lone  send     "say send send"
+
+section "read that: the phrase on its own, as people ask for it"
+reset_narration
+expect FIRE   read  -        "Read that."
+expect FIRE   read  -        "read this"
+expect FIRE   read  -        "Okay, read that."               # whisper, observed
+expect FIRE   read  -        "please read that"
+expect FIRE   read  -        "can you read that"
+expect FIRE   read  -        "read that out loud"             # whisper, observed
+expect FIRE   read  -        "read that again please"
+expect FIRE   read  -        "read that read that"            # repeat-to-force
+expect ignore read  -        "did you read that"              # a conversation
+expect ignore read  -        "I read that"
+expect ignore read  -        "already read that one"
+expect ignore read  -        "read the file"
+expect ignore read  -        "reading that"
+expect ignore read  -        "read"
+expect ignore read  -        "that"
+expect ignore read  -        "okay please"
+
+section "read that: the narration's 'that' must not eat yours"
+# Word-by-word subtraction would take YOUR "that" whenever the agent had said
+# "that" in the last twelve seconds — nearly always — leaving a lone "read".
+reset_narration
+narrating "So that is the fix, and that should hold."
+expect FIRE   read  -        "so that is the fix read that"
+reset_narration
+narrating "I read the config and that was it."
+expect FIRE   read  -        "i read the config read that and that was it"
+# Only the narration saying the WHOLE phrase cancels it...
+reset_narration
+narrating "I read that file before editing it."
+expect ignore read  -        "I read that file before editing it"
+reset_narration
+narrating "Read that again."
+expect ignore read  -        "read that again"
+# ...and by count, so you saying it over the agent still lands.
+expect FIRE   read  -        "read that again read that"
+
+# =============================================================================
+# Not matching, but the commands' effect on a selection reading (Ctrl+b P or
+# "read that"), which plays outside speak_loop. Driven against the listener's
+# real handlers, a stand-in reader process, and the real speak-selection.py for
+# --stop. Before this, "pause" set the narration's pause and the reading talked
+# straight through it, and ending a dictation lifted the reading's hold, so the
+# agent started talking over the selection.
+section "read that: pause / play / cancel / dictation act on the reading"
+load reading_pid reading_active reading_paused_by_you resume_reading \
+     pause_playback resume_playback do_pause do_play do_cancel
+buzz() { BUZZED=1; }; ack() { :; }; log_lifecycle() { :; }; tmux() { :; }
+player_pid() { :; }; framing_pid() { :; }; signal_tree() { :; }; kill_inflight_afplay() { :; }
+RD="$(mktemp -d -t readctl.XXXXXX)"
+trap 'rm -f "$TTS_SPEAKING_FILE"; rm -rf "$RD"; kill "${READER:-}" 2>/dev/null' EXIT
+TTS_DIR="$RD"; export SPEAKSEL_TTS_DIR="$RD" SPEAKSEL_RUN_DIR="$RD"
+SEL_SCRIPT="$PWD/plugins/tts/speak-selection.py"
+SEL_PID_FILE="$RD/selection.pid"; SEL_HOLD_FILE="$RD/selection.hold"
+SEL_PAUSED_FILE="$RD/selection.paused"
+SPOOL="$RD/77.stream"; mkdir -p "$SPOOL"
+SPEAKLOOP_PAUSE_FILE="$RD/77.pause"; SPEAKLOOP_CANCEL_FILE="$RD/77.cancel"
+PANE_ID=%77; STT_WAKE_PLAY_WORD=play; STT_WAKE_CANCEL_WORD=cancel
+check() {                          # check "<description>" <test command...>
+    local what="$1"; shift
+    if "$@"; then PASS=$((PASS+1)); else FAIL=$((FAIL+1)); printf 'FAIL  %s\n' "$what"; fi
+}
+exists() { [[ -e "$1" ]]; }
+absent() { [[ ! -e "$1" ]]; }
+start_reader() {                   # a live "reader", holding the narration
+    [[ -n "${READER:-}" ]] && kill "$READER" 2>/dev/null
+    python3 -c 'import time; time.sleep(60)' speak-selection & READER=$!
+    disown "$READER"                 # no "Terminated" notices when it is stopped
+    echo "$READER" > "$SEL_PID_FILE"
+    echo "$SPEAKLOOP_PAUSE_FILE" > "$SEL_HOLD_FILE"; touch "$SPEAKLOOP_PAUSE_FILE"
+    rm -f "$SEL_PAUSED_FILE" "$SPOOL/paused"; PAUSED=0; READ_PAUSED_PID=""; BUZZED=0
+    sleep 0.2
+}
+
+start_reader
+check "a live reader is seen" reading_active
+do_pause
+check "'pause' during a reading pauses the reading" exists "$SEL_PAUSED_FILE"
+check "...and not the narration's own state" eval '[[ $PAUSED == 0 ]] && absent "$SPOOL/paused"'
+pause_playback; resume_playback    # a dictation, start to end
+check "a reading YOU paused stays paused through a dictation" exists "$SEL_PAUSED_FILE"
+do_play
+check "'play' resumes the reading" absent "$SEL_PAUSED_FILE"
+check "...with the narration still held for it" exists "$SPEAKLOOP_PAUSE_FILE"
+do_play
+check "'play' with nothing paused buzzes" eval '[[ $BUZZED == 1 ]]'
+
+start_reader
+pause_playback
+check "dictation quiets the reading (the mic must not record it)" exists "$SEL_PAUSED_FILE"
+resume_playback
+check "dictation ending brings the reading back" absent "$SEL_PAUSED_FILE"
+check "...and does NOT start the narration under it" exists "$SPEAKLOOP_PAUSE_FILE"
+
+start_reader
+pause_playback; PAUSED=1           # narration paused by you: end_dictation skips resume_playback
+resume_reading
+check "dictation ending resumes the reading even with narration paused" absent "$SEL_PAUSED_FILE"
+
+start_reader
+rm -f "$SEL_HOLD_FILE"; PAUSED=1; touch "$SPOOL/paused"    # your pause, from before the reading
+PAUSED=0; rm -f "$SPOOL/paused"; resume_playback            # what "recap" / "repeat" do
+check "un-pausing narration mid-reading leaves it paused under the reading" exists "$SPEAKLOOP_PAUSE_FILE"
+check "...and hands that pause to the reader to lift when it ends" \
+    eval '[[ "$(cat "$SEL_HOLD_FILE")" == "$SPEAKLOOP_PAUSE_FILE" ]]'
+
+start_reader
+do_pause; do_pause
+check "'pause' twice pauses the narration too, so it stays quiet after" \
+    eval '[[ $PAUSED == 1 ]] && exists "$SPOOL/paused" && exists "$SEL_PAUSED_FILE"'
+
+start_reader
+do_cancel
+sleep 0.2
+check "'cancel' stops the reading" eval '! kill -0 "$READER" 2>/dev/null'
+check "...and the narration it held is free again" absent "$SPEAKLOOP_PAUSE_FILE"
+
+touch "$SPEAKLOOP_PAUSE_FILE"; rm -f "$SEL_PAUSED_FILE"
+resume_playback
+check "with no reading, resume lifts the narration pause as before" absent "$SPEAKLOOP_PAUSE_FILE"
+sleep 60 & OTHER=$!; disown "$OTHER"; echo "$OTHER" > "$SEL_PID_FILE"
+check "a reused pid that is not the reader is not a reading" eval '! reading_active'
+kill "$OTHER" 2>/dev/null
 
 printf '\n%s\n' "-----------------------------------------"
 printf 'passed %d   failed %d\n' "$PASS" "$FAIL"
