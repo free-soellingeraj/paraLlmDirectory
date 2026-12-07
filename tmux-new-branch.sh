@@ -184,6 +184,52 @@ select_repo() {
     } | fzf --prompt="Select project(s) [Tab=select, Enter=confirm]: " --height=40% --reverse --multi
 }
 
+# The remote a project is cloned from. Most repos call it origin, but not all
+# (matterboard-secure's only remote is "secure"), so: origin if there is one,
+# else the remote the checked-out branch tracks, else the repo's only remote.
+# Prints nothing and fails when there is no remote, or several and no way to pick.
+# (The env's own clone always calls it origin: that is git clone's default.)
+clone_remote() {
+    local root="$1" branch r
+    if git -C "$root" remote get-url origin >/dev/null 2>&1; then
+        echo origin
+        return 0
+    fi
+    branch="$(git -C "$root" symbolic-ref --quiet --short HEAD 2>/dev/null)"
+    if [[ -n "$branch" ]]; then
+        r="$(git -C "$root" config "branch.$branch.remote" 2>/dev/null)"
+        if [[ -n "$r" ]] && git -C "$root" remote get-url "$r" >/dev/null 2>&1; then
+            echo "$r"
+            return 0
+        fi
+    fi
+    r="$(git -C "$root" remote 2>/dev/null)"
+    if [[ -n "$r" && "$r" != *$'\n'* ]]; then
+        echo "$r"
+        return 0
+    fi
+    return 1
+}
+
+# The URL to clone a project from, or a message saying why there is none.
+# Usage: remote_url=$(clone_url "/path/to/repo") || { echo "$remote_url"; ...; }
+clone_url() {
+    local root="$1" remote
+    if remote="$(clone_remote "$root")"; then
+        git -C "$root" remote get-url "$remote" 2>/dev/null && return 0
+    fi
+    local remotes
+    remotes="$(git -C "$root" remote 2>/dev/null | tr '\n' ' ')"
+    echo "No remote to clone from in $root"
+    if [[ -n "$remotes" ]]; then
+        echo "It has several remotes (${remotes% }) and its branch tracks none of them."
+        echo "Check out a branch that tracks one, or name the one to use 'origin'."
+    else
+        echo "It has no git remote at all; add one first."
+    fi
+    return 1
+}
+
 # Find existing branch clones for a specific project in envs/
 select_existing_clone() {
     local project="$1"
@@ -201,18 +247,20 @@ select_existing_clone() {
 select_remote_branch() {
     local repo_root="$1"
     local project="$2"
+    local remote
+    remote="$(clone_remote "$repo_root")" || remote=origin
 
     # Fetch latest from remote
-    git -C "$repo_root" fetch --prune 2>/dev/null
+    git -C "$repo_root" fetch --prune "$remote" 2>/dev/null
 
-    # Get remote branches, excluding HEAD and already-cloned branches
+    # Get the remote's branches (not every remote's, and with its own prefix
+    # stripped, not just "origin/"), excluding HEAD and already-cloned branches
     {
         echo "← Back"
-        git -C "$repo_root" branch -r 2>/dev/null | \
-            grep -v 'HEAD' | \
-            sed 's|origin/||' | \
-            sed 's/^[ *]*//' | \
-            while read -r branch; do
+        git -C "$repo_root" for-each-ref --format='%(refname)' "refs/remotes/$remote" 2>/dev/null | \
+            while read -r ref; do
+                branch="${ref#"refs/remotes/$remote/"}"
+                [[ "$branch" == "HEAD" ]] && continue
                 # Exclude branches that already have local clones
                 if [[ ! -d "$ENVS_DIR/${project}-${branch}" ]]; then
                     echo "$branch"
@@ -437,10 +485,8 @@ main() {
 
                     # Get the remote URL from the original repo
                     local remote_url
-                    remote_url=$(git -C "$repo_root" remote get-url origin 2>/dev/null)
-
-                    if [[ -z "$remote_url" ]]; then
-                        echo "No remote 'origin' found in $repo_root"
+                    if ! remote_url=$(clone_url "$repo_root"); then
+                        echo "$remote_url"
                         echo "Press enter to close."
                         read -r
                         [[ "$env_preexisted" == false ]] && rm -rf "$ENV_DIR"
@@ -538,10 +584,8 @@ main() {
 
                     # Get the remote URL from the original repo
                     local remote_url
-                    remote_url=$(git -C "$repo_root" remote get-url origin 2>/dev/null)
-
-                    if [[ -z "$remote_url" ]]; then
-                        echo "No remote 'origin' found in $repo_root"
+                    if ! remote_url=$(clone_url "$repo_root"); then
+                        echo "$remote_url"
                         echo "Press enter to close."
                         read -r
                         rm -rf "$ENV_DIR"

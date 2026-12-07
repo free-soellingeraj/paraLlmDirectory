@@ -2072,3 +2072,28 @@ plugins/tts/speak-selection.py (`play`, `PAUSED_FILE`)
 **Test**: `tests/test-command-matching.sh` — "read that: pause / play / cancel /
 dictation" (18 checks against the real handlers); `tests/test-speak-selection.py`
 — "pause and play"
+
+## BUG-081: Ctrl+b c could not open a session for a repo without an "origin" remote
+
+**Symptom.** Ctrl+b c → matterboard-secure → New (or Attach) stopped at
+"No remote 'origin' found in /Users/aaron/code/matterboard-secure", deleted the
+env directory it had just made, and closed. Resume had nothing to offer, since
+no clone had ever been made. So there was no way to start a session for that
+project at all.
+
+**Cause.** Both clone paths ran `git remote get-url origin`. matterboard-secure's
+only remote is called `secure`. Attach had the same assumption a second time:
+it listed `git branch -r` and stripped only `origin/`, so a `secure` repo would
+have offered `secure/main` as a branch name.
+
+**Fix.** `clone_remote` picks `origin` if there is one, else the remote the
+checked-out branch tracks, else the repo's only remote. It refuses to guess
+between several. `clone_url` turns that into the URL, or into a message naming
+the remotes. Attach fetches and lists that remote's branches with its own
+prefix stripped. The env's clone still calls its remote `origin`, since that is
+`git clone`'s default and what the save/restore scripts read.
+
+**File**: tmux-new-branch.sh (`clone_remote`, `clone_url`, `select_remote_branch`,
+the New and Attach clone loops)
+**Test**: `/bin/bash tests/test-new-branch-remote.sh` (13 checks against local
+bare repos)
