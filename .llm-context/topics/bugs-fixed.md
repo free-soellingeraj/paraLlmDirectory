@@ -2097,3 +2097,36 @@ prefix stripped. The env's clone still calls its remote `origin`, since that is
 the New and Attach clone loops)
 **Test**: `/bin/bash tests/test-new-branch-remote.sh` (13 checks against local
 bare repos)
+
+## BUG-082: speak mode read Haiku's refusal message aloud as narration
+
+**Symptom.** In speak mode on a matterboard-secure pane, the voice said "API
+Error: Haiku 5.5 can't help with this. Start a new session to continue... How
+to reword it: https://code.claude.com/docs/en/errors..." in the middle of the
+narration, more than once. It sounded like the agent was refusing. The agent
+was fine: the text is in no transcript. It came from the narration rewriter.
+
+**Cause.** `_claude()` in `speak_loop.py` read `claude -p`'s stdout and never
+looked at the exit code. On any API error, a refusal included, `claude -p`
+exits 1 and prints the error message on **stdout** (checked: an unknown
+model gives exit 1 and the message on stdout). So the error became that
+block's narration. Haiku 5.5's safety check refuses some ordinary agent text,
+and security work like matterboard-secure's seems to trigger it more. The retry
+made it worse: it asked the same Haiku again with a longer timeout, and that
+usually refuses the same text again. The recap (on Sonnet) went through the
+same `_claude()` with the same flaw.
+
+**Fix.** `_claude_run()` returns `(text, failure)`. A non-zero exit, stdout
+starting with "API Error", or empty output is a failure, logged with the CLI's
+own error line and never returned as text. `_claude_twice()` owns the one retry:
+- a **timeout** retries the same model with more time, as before;
+- an **API error** retries on `SPEAKLOOP_REWRITE_FALLBACK_MODEL` (default
+  `sonnet`), since the same model would most likely refuse again.
+
+The recap keeps retrying its own model (no fallback). A block that fails twice
+is skipped silently, as before.
+
+**File**: prototype/speak_loop.py (`_claude_run`, `_claude_twice`, `rewrite`,
+`recap`)
+**Test**: `python3 tests/test-rewrite-errors.py` (15 checks; a stub `claude` on
+PATH plays each model's part. Against the old `speak_loop.py`, 8 of them fail.)

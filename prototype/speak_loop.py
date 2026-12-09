@@ -187,27 +187,73 @@ def split_block(text: str, target: int = 700):
     return out
 
 
-def _claude(prompt: str, model: str, timeout: int) -> str:
-    """One `claude -p` call. Empty string on any failure/timeout."""
+# Where a narration rewrite goes when the narration model REFUSES it, or the API
+# errors. Haiku 5.5's safety check misfires on ordinary agent text (security
+# work in particular), and asking the same model again gets the same refusal,
+# so the retry after an API error is on this model instead. Same model = off.
+REWRITE_FALLBACK_MODEL = os.environ.get("SPEAKLOOP_REWRITE_FALLBACK_MODEL", "sonnet")
+
+
+def _claude_run(prompt: str, model: str, timeout: float):
+    """One `claude -p` call -> (text, failure). `failure` is "" on success,
+    "timeout", or the CLI's own error line.
+
+    The exit code is the ONLY thing that tells narration from an error: on any
+    API error, a refusal included, `claude -p` exits 1 and prints the error
+    message on STDOUT ("API Error: Haiku 5.5 can't help with this. Start a new
+    session..."). Reading stdout regardless is how that sentence got spoken."""
     try:
-        out = subprocess.run(
+        r = subprocess.run(
             ["claude", "-p", "--model", model],
             input=prompt, capture_output=True, text=True, timeout=timeout,
-        ).stdout.strip()
-    except Exception:
-        return ""
-    return _PREAMBLE.sub("", out).strip()
+        )
+    except subprocess.TimeoutExpired:
+        return "", "timeout"
+    except Exception as e:
+        return "", type(e).__name__
+    out = r.stdout.strip()
+    if r.returncode != 0 or out.startswith("API Error"):
+        line = out.splitlines()[0] if out else ""
+        return "", (line[:160] or f"exit {r.returncode}")
+    out = _PREAMBLE.sub("", out).strip()
+    return (out, "") if out else ("", "empty output")
 
 
-def rewrite(text: str, model: str, timeout: int = 30) -> str:
-    """Technical agent text -> comprehensible speech via `claude -p`. Empty on
-    failure so the caller can skip rather than speak raw markdown."""
-    return _claude(REWRITE_PROMPT + text, model, timeout)
+def _claude(prompt: str, model: str, timeout: float) -> str:
+    """One `claude -p` call. Empty string on any failure/timeout (logged)."""
+    out, why = _claude_run(prompt, model, timeout)
+    if why:
+        print(f"  ✗ claude -p --model {model}: {why}", file=sys.stderr)
+    return out
 
 
-def recap(text: str, model: str, timeout: int = 45) -> str:
-    """Recent transcript -> a short spoken 'where things stand' update."""
-    return _claude(RECAP_PROMPT + text, model, timeout)
+def _claude_twice(prompt: str, model: str, fallback, timeout: float,
+                  retry_timeout: float) -> str:
+    """A call and one retry. A timeout retries the same model with more time;
+    an API error (a refusal, an overload) retries on `fallback`, because the
+    same model would most likely refuse the same text again. Empty if both fail."""
+    out, why = _claude_run(prompt, model, timeout)
+    if not why:
+        return out
+    print(f"  ✗ claude -p --model {model}: {why}", file=sys.stderr)
+    if why != "timeout" and fallback and fallback != model:
+        print(f"  ↻ retrying on {fallback}", file=sys.stderr)
+        return _claude(prompt, fallback, timeout)
+    return _claude(prompt, model, retry_timeout)
+
+
+def rewrite(text: str, model: str, timeout: float = 45, retry_timeout: float = 75,
+            fallback=REWRITE_FALLBACK_MODEL) -> str:
+    """Technical agent text -> comprehensible speech via `claude -p`, with one
+    retry (see _claude_twice). Empty on failure so the caller can skip rather
+    than speak raw markdown, or an error message."""
+    return _claude_twice(REWRITE_PROMPT + text, model, fallback, timeout, retry_timeout)
+
+
+def recap(text: str, model: str, timeout: float = 25, retry_timeout: float = 40) -> str:
+    """Recent transcript -> a short spoken 'where things stand' update. Retries
+    the same model (no fallback): the recap model is chosen for its quality."""
+    return _claude_twice(RECAP_PROMPT + text, model, None, timeout, retry_timeout)
 
 
 def sentences(text: str):
@@ -823,7 +869,7 @@ def run(args) -> None:
             if len(pt) < REWRITE_MIN_CHARS and not _CODEY.search(pt):
                 parts.append(despeak(pt))       # already speakable — no LLM
                 continue
-            narr = rewrite(pt, args.model, timeout=45) or rewrite(pt, args.model, timeout=75)
+            narr = rewrite(pt, args.model)
             if narr:
                 parts.append(despeak(narr))
             else:
@@ -1172,8 +1218,7 @@ def run(args) -> None:
                         # Shorter than the old 60/90. On one turn of context a
                         # haiku recap lands in ~2-3s; a 60s first attempt only
                         # meant a stall cost 150s before you heard the failure.
-                        narr = recap(ctx, RECAP_MODEL, timeout=25) \
-                            or recap(ctx, RECAP_MODEL, timeout=40)
+                        narr = recap(ctx, RECAP_MODEL)
                         if narr:
                             enqueue_prio(narr, "⟳")
                         else:

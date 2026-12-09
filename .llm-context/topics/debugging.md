@@ -294,6 +294,16 @@ Quick checks:
 - Kill switch: press `Ctrl+b o` in the bound pane, or `echo -n > /tmp/para-llm-tts/stream.pane`
   — all three workers exit within ~1s (they re-check the mode file every loop).
 
+**Narration rewrite failures** (the current speak loop, `prototype/speak_loop.py`):
+every failed `claude -p` call is logged to `/tmp/para-speakloop/<pane>.log`
+with the CLI's own error line, e.g.
+`✗ claude -p --model haiku: API Error: Haiku 5.5 can't help with this...`
+followed by `↻ retrying on sonnet`. `grep -E '✗|↻' /tmp/para-speakloop/*.log`
+shows how often the narration model refuses or times out. A block that fails
+on both models is skipped (`✗ rewrite failed, skipped`), never read out as an
+error. `SPEAKLOOP_REWRITE_FALLBACK_MODEL` picks the second model (default
+`sonnet`); set it to the narration model to turn the switch off. See BUG-082.
+
 **Known limitation — small panes**: Claude Code renders on the alternate
 screen, so the watcher sees only the visible viewport. In a short
 command-center tile (~15 rows), prose can scroll out within a couple of
