@@ -188,58 +188,92 @@ def split_block(text: str, target: int = 700):
 
 
 # Where a narration rewrite goes when the narration model REFUSES it, or the API
-# errors. Haiku 5.5's safety check misfires on ordinary agent text (security
-# work in particular), and asking the same model again gets the same refusal,
-# so the retry after an API error is on this model instead. Same model = off.
+# errors. Asking the same model again gets the same refusal, so the retry after
+# an API error is on this model instead. Same model as the narrator = off.
 REWRITE_FALLBACK_MODEL = os.environ.get("SPEAKLOOP_REWRITE_FALLBACK_MODEL", "sonnet")
+# Thinking effort per call. Without these, every call inherited the user's
+# global Claude Code effortLevel (xhigh), which a rewrite gains nothing from.
+REWRITE_EFFORT = os.environ.get("SPEAKLOOP_REWRITE_EFFORT", "low")
+RECAP_EFFORT = os.environ.get("SPEAKLOOP_RECAP_EFFORT", "medium")
+NARRATOR_SYSTEM = (
+    "You turn a coding agent's written updates into natural spoken narration "
+    "for a text-to-speech voice. Follow the rules in the request exactly and "
+    "output only the speech.")
+# The narrator gets NONE of the user's Claude Code setup: no CLAUDE.md, skills,
+# plugins, hooks, MCP servers or tools, and its own system prompt (BUG-083).
+# A bare `claude -p` loaded all of it, ~80K tokens; the MCP servers' tool
+# definitions (mail, chats, threads) plus "rewrite this captured agent output"
+# read to Haiku 5.5's reasoning-extraction safeguard as a request to dump a
+# session, and it refused 3 calls in 3. With this context (under 1K tokens) it
+# refused none, and a call takes ~1.5s instead of ~4.5s.
+# --no-session-persistence: a narration is not a session worth resuming.
+# --output-format json: the only way to see a mid-stream safety stop, which
+# otherwise exits 0 with the model's apology as the "narration".
+CLAUDE_ARGS = ["--output-format", "json", "--no-session-persistence",
+               "--safe-mode", "--tools", ""]
 
 
-def _claude_run(prompt: str, model: str, timeout: float):
+def _claude_run(prompt: str, model: str, timeout: float, effort=None):
     """One `claude -p` call -> (text, failure). `failure` is "" on success,
-    "timeout", or the CLI's own error line.
+    "timeout", or why not ("refused: <the CLI's message>", "safety stop", ...).
 
-    The exit code is the ONLY thing that tells narration from an error: on any
-    API error, a refusal included, `claude -p` exits 1 and prints the error
-    message on STDOUT ("API Error: Haiku 5.5 can't help with this. Start a new
-    session..."). Reading stdout regardless is how that sentence got spoken."""
+    Never returns an error as text. On an API error, a refusal included,
+    `claude -p` exits 1 with the message as its result ("API Error: Haiku 5.5
+    can't help with this..."), and BUG-082 was that message being spoken. A
+    safety stop MID-response is subtler: Claude Code tells the model "your
+    response was stopped by a safety classifier", the model apologises ("I
+    can't continue that narration..."), and the call exits 0 with the apology
+    as its result. Only `safety_stops` in the JSON result shows it."""
+    cmd = ["claude", "-p", "--model", model, *CLAUDE_ARGS,
+           "--system-prompt", NARRATOR_SYSTEM]
+    if effort:
+        cmd += ["--effort", effort]
     try:
-        r = subprocess.run(
-            ["claude", "-p", "--model", model],
-            input=prompt, capture_output=True, text=True, timeout=timeout,
-        )
+        r = subprocess.run(cmd, input=prompt, capture_output=True, text=True,
+                           timeout=timeout)
     except subprocess.TimeoutExpired:
         return "", "timeout"
     except Exception as e:
         return "", type(e).__name__
-    out = r.stdout.strip()
-    if r.returncode != 0 or out.startswith("API Error"):
+    try:
+        d = json.loads(r.stdout)
+    except ValueError:
+        out = r.stdout.strip()
         line = out.splitlines()[0] if out else ""
         return "", (line[:160] or f"exit {r.returncode}")
-    out = _PREAMBLE.sub("", out).strip()
+    result = (d.get("result") or "").strip()
+    if d.get("is_error") or r.returncode != 0:
+        line = result.splitlines()[0] if result else ""
+        why = d.get("stop_reason") == "refusal" and "refused" or "error"
+        return "", f"{why}: {line[:160] or f'exit {r.returncode}'}"
+    if d.get("safety_stops"):
+        return "", f"safety stop: {result[:100]}"
+    out = _PREAMBLE.sub("", result).strip()
     return (out, "") if out else ("", "empty output")
 
 
-def _claude(prompt: str, model: str, timeout: float) -> str:
+def _claude(prompt: str, model: str, timeout: float, effort=None) -> str:
     """One `claude -p` call. Empty string on any failure/timeout (logged)."""
-    out, why = _claude_run(prompt, model, timeout)
+    out, why = _claude_run(prompt, model, timeout, effort)
     if why:
         print(f"  ✗ claude -p --model {model}: {why}", file=sys.stderr)
     return out
 
 
 def _claude_twice(prompt: str, model: str, fallback, timeout: float,
-                  retry_timeout: float) -> str:
+                  retry_timeout: float, effort=None) -> str:
     """A call and one retry. A timeout retries the same model with more time;
-    an API error (a refusal, an overload) retries on `fallback`, because the
-    same model would most likely refuse the same text again. Empty if both fail."""
-    out, why = _claude_run(prompt, model, timeout)
+    anything else (a refusal, a safety stop, an overload) retries on
+    `fallback`, because the same model would most likely refuse the same text
+    again. Empty if both fail."""
+    out, why = _claude_run(prompt, model, timeout, effort)
     if not why:
         return out
     print(f"  ✗ claude -p --model {model}: {why}", file=sys.stderr)
     if why != "timeout" and fallback and fallback != model:
         print(f"  ↻ retrying on {fallback}", file=sys.stderr)
-        return _claude(prompt, fallback, timeout)
-    return _claude(prompt, model, retry_timeout)
+        return _claude(prompt, fallback, timeout, effort)
+    return _claude(prompt, model, retry_timeout, effort)
 
 
 def rewrite(text: str, model: str, timeout: float = 45, retry_timeout: float = 75,
@@ -247,13 +281,15 @@ def rewrite(text: str, model: str, timeout: float = 45, retry_timeout: float = 7
     """Technical agent text -> comprehensible speech via `claude -p`, with one
     retry (see _claude_twice). Empty on failure so the caller can skip rather
     than speak raw markdown, or an error message."""
-    return _claude_twice(REWRITE_PROMPT + text, model, fallback, timeout, retry_timeout)
+    return _claude_twice(REWRITE_PROMPT + text, model, fallback, timeout,
+                         retry_timeout, REWRITE_EFFORT)
 
 
 def recap(text: str, model: str, timeout: float = 25, retry_timeout: float = 40) -> str:
     """Recent transcript -> a short spoken 'where things stand' update. Retries
     the same model (no fallback): the recap model is chosen for its quality."""
-    return _claude_twice(RECAP_PROMPT + text, model, None, timeout, retry_timeout)
+    return _claude_twice(RECAP_PROMPT + text, model, None, timeout, retry_timeout,
+                         RECAP_EFFORT)
 
 
 def sentences(text: str):

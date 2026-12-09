@@ -71,7 +71,14 @@ run_codex() {
 
 run_claude() {
     command -v claude >/dev/null 2>&1 || return 1
-    (cd "$CWD" && run_capped claude -p --model "${TTS_SUMMARIZER_MODEL:-sonnet}" < "$PROMPT_FILE" > "$OUTPUT_FILE")
+    # None of the user's Claude Code setup (CLAUDE.md, skills, plugins, hooks,
+    # MCP servers, tools): in that ~80K-token context Haiku/Sonnet's
+    # reasoning-extraction safeguard refuses "rewrite this captured output"
+    # requests. See BUG-083 and prototype/speak_loop.py CLAUDE_ARGS.
+    (cd "$CWD" && run_capped claude -p --model "${TTS_SUMMARIZER_MODEL:-sonnet}" \
+        --safe-mode --tools "" --no-session-persistence --effort medium \
+        --system-prompt "You turn terminal output into concise speakable prose for a text-to-speech voice. Output only the speech." \
+        < "$PROMPT_FILE" > "$OUTPUT_FILE")
 }
 
 # Backend: claude by default. The OpenAI codex sub was cancelled 2026-07, so
