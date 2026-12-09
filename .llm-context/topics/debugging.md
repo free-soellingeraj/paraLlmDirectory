@@ -303,6 +303,11 @@ shows how often the narration model refuses or times out. A block that fails
 on both models is skipped (`✗ rewrite failed, skipped`), never read out as an
 error. `SPEAKLOOP_REWRITE_FALLBACK_MODEL` picks the second model (default
 `sonnet`); set it to the narration model to turn the switch off. See BUG-082.
+If refusals come back, check that `CLAUDE_ARGS` still keeps the narrator out of
+your Claude Code setup (BUG-083). To reproduce one by hand, run
+`echo hi | claude -p --model haiku --output-format json` and look at
+`stop_reason`, `safety_stops` and `usage` (context tokens), then compare with the
+same call plus `--safe-mode`.
 
 **Known limitation — small panes**: Claude Code renders on the alternate
 screen, so the watcher sees only the visible viewport. In a short

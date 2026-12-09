@@ -2110,8 +2110,8 @@ was fine: the text is in no transcript. It came from the narration rewriter.
 looked at the exit code. On any API error, a refusal included, `claude -p`
 exits 1 and prints the error message on **stdout** (checked: an unknown
 model gives exit 1 and the message on stdout). So the error became that
-block's narration. Haiku 5.5's safety check refuses some ordinary agent text,
-and security work like matterboard-secure's seems to trigger it more. The retry
+block's narration. (Why Haiku refused at all is BUG-083: it was the context
+`claude -p` loaded, not the agent text, as first guessed here.) The retry
 made it worse: it asked the same Haiku again with a longer timeout, and that
 usually refuses the same text again. The recap (on Sonnet) went through the
 same `_claude()` with the same flaw.
@@ -2130,3 +2130,58 @@ is skipped silently, as before.
 `recap`)
 **Test**: `python3 tests/test-rewrite-errors.py` (15 checks; a stub `claude` on
 PATH plays each model's part. Against the old `speak_loop.py`, 8 of them fail.)
+
+## BUG-083: Haiku refused the narration because `claude -p` loaded the user's whole setup
+
+**Symptom.** After BUG-082 stopped the refusal message being *spoken*, the
+refusals themselves remained: "Haiku 5.5 can't help with this... It looked like
+a request for Claude's internal reasoning" (`[reasoning_extraction]`). There was
+a quieter form too. Spoken lines like "The narration I was writing was stopped
+by a safety check, so I won't continue" and "If you paste the material you want
+narrated, I can rewrite it" were Haiku's apology after a **mid-stream** safety
+stop. Claude Code tells the model its response was stopped, the model
+apologises, and the call exits 0 with the apology as its output.
+
+**Cause.** A bare `claude -p --model haiku` is a full Claude Code session. It
+loads Claude Code's system prompt, the global and project CLAUDE.md, skills,
+plugins and their hooks, and every MCP server, about **80K tokens** for a
+two-sentence rewrite. It also inherits the global `effortLevel` (xhigh). In
+that context, Haiku 5.5's reasoning-extraction safeguard treats "rewrite this
+captured coding-agent output" as a request to dump a session. Measured with one
+fixed narration request, 3 runs each (`--output-format json`, counting
+`safety_stops`):
+
+| context | flagged | context tokens | time |
+|---|---|---|---|
+| bare `claude -p` (what speak mode ran) | 3/3 | 80K | ~4.5s |
+| `--disable-slash-commands` (no skills) | 3/3 | 73K | ~3.6s |
+| `--strict-mcp-config` (no MCP servers) | 0/3 | 28K | ~1.8s |
+| `--safe-mode` | 0/3 | 20K | ~1.4s |
+| `--system-prompt` only | 1/3 (mid-stream stop) | 37-73K | ~3.3s |
+| safe-mode + no tools + own system prompt + `--effort low` | 0/3 | 0.9K | ~1.4s |
+
+The MCP servers are most of the load: with `--tools ""` alone, every MCP tool
+loads undeferred and the context jumps to 576K tokens. The rate is not stable.
+A first replay of this morning's 13 real blocks had no refusals; a second had 1.
+The synthetic request was refused every time.
+
+**Fix.** The narrator now runs with none of the user's setup. `CLAUDE_ARGS` is
+`--safe-mode --tools "" --no-session-persistence --output-format json`, plus
+its own `--system-prompt` and an explicit `--effort`
+(`SPEAKLOOP_REWRITE_EFFORT`, default `low`; `SPEAKLOOP_RECAP_EFFORT`, default
+`medium`). The JSON result makes a mid-stream stop visible (`safety_stops`):
+it is treated like a refusal and retried on the fallback model, never spoken.
+On this morning's real blocks: bare setup 1/13 refused, median 4.3s; minimal
+0/26, median 2.2s; recaps 0/2 both ways. Side effects: no session file per
+narration, and the user's SessionStart/SessionEnd/PreToolUse hooks no longer
+fire for every narration call.
+`plugins/tts/summarize-for-speech.sh` (Ctrl+b p with the `claude` backend) gets
+the same flags.
+
+**File**: prototype/speak_loop.py (`CLAUDE_ARGS`, `NARRATOR_SYSTEM`,
+`_claude_run`), plugins/tts/summarize-for-speech.sh (`run_claude`)
+**Test**: `python3 tests/test-rewrite-errors.py` (25 checks: the flags, safety
+stops, refusals, retries)
+**Needs**: a `claude` CLI with `--safe-mode`, `--effort` and
+`--no-session-persistence` (2.1.340 has all three). An older CLI fails every
+call, which is logged as `✗ claude -p ... unknown option`.
